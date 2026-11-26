@@ -1,5 +1,5 @@
 ---
-tags: [airflow, airflow3, kubernetes, kubernetesexecutor, dag-processor, s3]
+tags: [airflow, airflow3, kubernetes, kubernetesexecutor, dag-processor, s3, metadata-db, dag-bundles]
 created: 2026-11-26
 ---
 
@@ -12,7 +12,7 @@ Cómo se mueven los DAGs en Airflow 3.2.2 desplegado en EKS con el chart oficial
 - dag-processor = el que convierte lo primero en lo segundo
 - Pod de tarea = el único, además del dag-processor, que necesita los ficheros
 
-Relacionado: [[Airflow - Componentes y modo diferido]] (los componentes en 2.11 con Celery) y [[IRSA y Pod Identity]] (cómo leen S3 los pods).
+Relacionado: [[Airflow - Componentes y modo diferido]] (los componentes en 2.11 con Celery), [[IRSA y Pod Identity]] (cómo leen S3 los pods) y [[Airflow 3 - Repaso de lo entendido]] (resumen para repasar, con las correcciones).
 
 ## Mapa
 
@@ -76,10 +76,57 @@ La pestaña Code enseña el contenido completo del `.py` donde está definido el
 
 - No se ven los módulos que importa (`dag_utils/`, `utils/`) ni los `.sql`.
 - Si un mismo `.py` genera varios DAGs, en todos aparece ese fichero entero.
+- Es el texto de la última vez que el DAG se escribió en la base de datos, así que puede ir por detrás de S3 (ver [[#Los tiempos]]).
+
+## Qué guarda exactamente la base de datos
+
+Por cada DAG, lo escribe el dag-processor (columnas sacadas de los modelos de Airflow 3.2.2):
+
+| Tabla | Qué guarda |
+| --- | --- |
+| `dag_code` | `source_code`: el texto completo del `.py` donde se define el DAG, con su ruta (`fileloc`) y un hash. Solo ese fichero: ni `utils/`, ni los `.sql`, ni los YAML de `config/` |
+| `serialized_dag` | `data`: el JSON con la estructura (en `data_compressed` si es grande) y `dag_hash` para saber si ha cambiado |
+| `dag_version` | Número de versión, bundle del que salió (`dags-folder`), `bundle_version` (vacío: la carpeta local no tiene versiones) y fechas |
+| `dag` | Una fila por DAG con lo que usan el scheduler y la UI sin abrir el JSON: `is_paused`, `is_stale`, el schedule y su descripción, `next_dagrun`, `max_active_runs`, `max_active_tasks`, owners, `last_parsed_time`, `last_parse_duration`, `has_import_errors` |
+| `dag_tag`, `dag_owner_attributes` | Tags y owners, para los filtros de la UI |
+| `import_error` | La traza de los ficheros que fallan al importarse: lo que sale en rojo arriba en la UI |
+| `dag_bundle` | Una fila por bundle: nombre, si está activo y cuándo se refrescó |
+
+Y además todo el estado:
+
+- **Ejecuciones:** `dag_run`, `task_instance` (estado de cada tarea), `task_instance_history` (intentos anteriores), `task_reschedule` y `trigger` (tareas diferidas).
+- **Datos entre tareas:** `xcom`.
+- **Configuración de uso:** `connection`, `variable` y `slot_pool`. Las connections que llegan como variables de entorno `AIRFLOW_CONN_*` (ExternalSecret) no están aquí: viven en el pod.
+- **Assets:** las tablas `asset_*`, si se usa scheduling por assets.
+- **Auditoría:** `log`, quién pausó, lanzó o borró qué. No son los logs de las tareas, que van a S3.
+- **Componentes vivos:** `job`, con los heartbeats del scheduler, el triggerer y el dag-processor.
 
 ## Por qué el pod de tarea necesita los ficheros
 
 Para ejecutar una tarea, el pod tiene que importar el `.py` real con Python. Ese fichero importa `dag_utils`, `utils` y lee los `.sql`, y nada de eso está en la base de datos. Las funciones de las tareas solo existen en el código.
+
+### De dónde sale cada import
+
+El pod no se baja solo el `.py`: se baja la carpeta `dags/` entera, y `utils/`, `dag_utils/` y `sql/` están dentro. "Solo importa el `.py` de su DAG" quiere decir que Python arranca por ese fichero y va cargando lo que pide; los demás DAGs están en el disco pero no se ejecutan. Con `dag_alfred_hist.py` de ejemplo:
+
+| Import | De dónde sale |
+| --- | --- |
+| `datetime`, `functools`, `typing` | Librería estándar del Python de la imagen |
+| `from airflow import DAG`, `airflow.models`, providers, `mng_logger` | Paquetes instalados con pip en la imagen (`requirements.txt` de mng-docker-images) |
+| `from utils.airflow_utils.operators.databricks import ...` | `/opt/airflow/dags/utils/airflow_utils/operators/databricks.py`, bajado de `s3://mng-datahub-dev-airflow/dags/utils/` con todo lo demás |
+
+Airflow añade `/opt/airflow/dags` al `sys.path` de Python, y por eso `utils` se encuentra como si fuera un paquete instalado. Lo que es Airflow y sus librerías viene en la imagen; lo vuestro (DAGs, helpers, `.sql`) viene de S3.
+
+### Por qué no lo leen de la base de datos
+
+En teoría Airflow podría ejecutar el `source_code` de `dag_code`, pero no lo hace:
+
+1. **Está incompleto.** Solo guarda el fichero que define el DAG. Un DAG es un programa Python con imports (`utils/`), ficheros que lee (`.sql`, YAML) y paquetes. Para ejecutar desde la base de datos tendría que guardar la carpeta entera en cada versión y hacer que Python importe desde ahí, cuando Python importa del disco.
+2. **No es para eso.** `dag_code` nació en Airflow 1.10, junto a la serialización de DAGs, para que el webserver pudiera enseñar el código sin tener los ficheros. Es una copia para leer.
+3. **Seguridad y aislamiento.** Airflow 3 va en la dirección contraria: los pods de tarea ya no se conectan a la base de datos, solo hablan con el api-server por la Execution API, que les da connections, variables y XCom, pero no código. Si el código saliera de la base de datos, quien pudiera escribir en ella podría ejecutar lo que quisiera en todos los pods. El código se reparte desde fuentes con control de cambios: Git, S3 o la imagen.
+4. **Carga.** La base de datos es lo que más sufre cuando Airflow crece. Servir la carpeta de código en cada arranque de pod la cargaría todavía más; S3 o Git escalan mejor.
+
+La respuesta de Airflow 3 al problema de fondo (que el pod ejecute el mismo código que se parseó) es guardar en la base de datos solo la referencia: con `GitDagBundle`, `dag_version.bundle_version` guarda el commit y el pod se baja ese commit concreto. La base de datos guarda el puntero, no el código.
 
 - Cada pod se baja **todo** `dags/` al arrancar, pero solo importa el `.py` de su DAG.
 - Airflow y los providers no se descargan: van en la imagen (`mng-airflow-k8s:3.2.2-91ecc62`), que cada nodo descarga una vez y guarda en caché (`pullPolicy: IfNotPresent`).
@@ -96,7 +143,48 @@ aws s3 ls s3://mng-datahub-dev-airflow/dags/ --recursive --human-readable --summ
 - La VPC del EKS tiene un endpoint de S3 de tipo Gateway en las route tables privadas (`dev/data_platform/global/vpc/endpoints_eks.tf` en mng-terraform). El tráfico a S3 no pasa por el NAT Gateway (unos 0,05 $/GB) y la transferencia de S3 a EC2 en la misma región es gratis desde cualquier AZ.
 - Solo se pagan las peticiones: unas 422 GET y una LIST por pod, unos 0,0002 $. Con 10.000 ejecuciones de tarea al mes, unos 2 $.
 - La alternativa sin descarga por pod sería un volumen EFS `ReadWriteMany` compartido, pero cuesta almacenamiento, lecturas y transferencia entre AZ. Con 2 MB no compensa.
-- Otra opción es `S3DagBundle` (provider de Amazon): el dag-processor y cada pod se bajan los DAGs ellos mismos con boto, sin init ni sidecar. También descarga el prefijo entero y no soporta versionado.
+- Otra opción es `S3DagBundle`: probado y descartado, ver [[#Por qué no usamos S3DagBundle]].
+
+## Qué hay en el bucket
+
+`s3://mng-datahub-dev-airflow/` en dev:
+
+| Ruta | Qué es | Quién lo usa |
+| --- | --- | --- |
+| `dags/` | Los DAGs y lo que importan: `utils/` (59 ficheros: operators y helpers), `dag_utils/`, `sql/`, `kubernetes/` | El sync, que lo copia al dag-processor y a cada pod |
+| `config/` | YAML de parámetros de los DAGs, como `api_ftp_ingest_parameters_availability.yaml` o `dag_dbt_*.yaml` | Los propios DAGs, que los leen de S3 al importarse |
+| `config/cicd/` | `*_files.yaml` con la lista de DAGs y YAMLs de cada repo | Parece el pipeline de despliegue; Airflow no los lee |
+| `plugins.zip` (417 MB), `requirements-airflow.txt` | Lo de MWAA | Nadie en EKS: va en la imagen |
+
+`config/` no se sincroniza. Un DAG como `dag_api_ftp_ingest_availability.py` hace en el código de nivel superior `load_s3_airflow_params("mng_jenkins", "mng-datahub-dev-airflow", "config/api_ftp_ingest_parameters_availability.yaml")`: cada vez que el dag-processor lo parsea, y cada vez que un pod lo importa, se baja el YAML de S3 con la connection `mng_jenkins`.
+
+> [!important] Connections que tienen que existir en EKS
+> Si `mng_jenkins` no existe, esos DAGs fallan al importarse y salen como import error. El mismo DAG crea además un cliente de boto3 con usuario y contraseña sacados de otra connection (líneas 50-57), que también tiene que existir.
+
+## Por qué no usamos S3DagBundle
+
+`S3DagBundle` (provider de Amazon) hace que Airflow se baje los DAGs él solo, sin contenedores de aws-cli. Se configuraría así:
+
+```yaml
+dagProcessor:
+  dagBundleConfigList:
+    - name: s3-dags
+      classpath: "airflow.providers.amazon.aws.bundles.s3.S3DagBundle"
+      kwargs:
+        bucket_name: mng-datahub-dev-airflow
+        prefix: dags
+        aws_conn_id: null        # credenciales de boto3, es decir, Pod Identity
+        refresh_interval: 30     # sin él toma [dag_processor] refresh_interval (900)
+```
+
+Probado el 26/11/2026 contra el bucket de dev desde la imagen `3.2.2-91ecc62`:
+
+- Descarga los ficheros **de uno en uno**, con dos peticiones por fichero. Los 420 ficheros tardaron 76 s desde el Mac, frente a 4 s con `aws s3 sync`, que va en paralelo. En EKS la latencia es menor: estimado 10-20 s por pod frente a 1-2 s, sin medir.
+- Un refresco sin cambios tarda 0,3 s, porque solo baja lo que cambió. Por eso va bien en procesos que viven mucho (dag-processor, workers de Celery) y mal con KubernetesExecutor, donde cada pod empieza de cero.
+- **No soporta versionado** (`supports_versioning = False`): los pods seguirían ejecutando lo último que haya en S3.
+- Pod Identity no inyecta la región: hace falta `AWS_DEFAULT_REGION=eu-west-1` para que boto3 use el endpoint Gateway de la VPC. Se ha dejado igualmente en el `env` común de los values, por el remote logging a S3.
+
+Decisión: seguimos con el init `s3-dags-init` en los pods y con init + sidecar `s3-dags-sync` en el dag-processor. Si algún día interesa, una alternativa intermedia es el bundle en el dag-processor y, en los pods, el init de aws-cli escribiendo en la carpeta del bundle (`/tmp/airflow/dag_bundles/s3-dags`): como `aws s3 sync` conserva tamaño y fecha, el bundle solo tendría que listar.
 
 ## Quién lee qué
 
@@ -170,3 +258,4 @@ config:
 
 - Values: `~/mango/poc/values.yaml` y la página [Values del Airflow POC](https://claude.ai/artifact/W3e17G4NsTLh3SmnmDrVLD).
 - Los tiempos salen del código de Airflow 3.2.2 en la imagen `3.2.2-91ecc62` (cola de parseo en `airflow/dag_processing/manager.py` y escritura en `airflow/models/serialized_dag.py`), sin medirlos en un despliegue.
+- Tablas y columnas de la base de datos: modelos de Airflow 3.2.2 en la misma imagen. Contenido del bucket y prueba de `S3DagBundle`: 26/11/2026, con el perfil `data-dev`.
