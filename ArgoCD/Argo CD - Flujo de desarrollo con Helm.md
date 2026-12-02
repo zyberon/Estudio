@@ -18,6 +18,8 @@ Hay que separar dos bucles:
 
 La regla para no dejar restos es que **todo lo que se cree en el cluster lo cree Argo** (para que lleve tracking y prune lo limpie) **o se cree en algo desechable** (un namespace o un cluster que se borra entero).
 
+**"Sin Git" no es "a mano".** En el cluster compartido lo que se salta es Git (la PR), no Argo: con `argocd app create` / `app set` / `sync --local` los values no pasan por Git, pero quien crea los objetos sigue siendo Argo, así que llevan tracking y prune los limpia. Lo único que deja restos es `helm install` o `kubectl apply` a mano en un cluster compartido. En un cluster local efímero sí se hace a mano, pero ahí los restos dan igual porque se borra el cluster entero.
+
 ```mermaid
 flowchart TD
   A[Cambio de values] --> B[Validar en local<br>helm lint / template / diff]
@@ -30,6 +32,17 @@ flowchart TD
   G --> H[Merge a main]
   H --> I[Limpiar: borrar app de pruebas<br>o argocd app unset]
 ```
+
+## Opciones valoradas y por qué no
+
+| Opción | Problema |
+|---|---|
+| Todo a mano (`helm install` + cambios a mano) | Rápido, pero quedan objetos olvidados en el cluster que nadie ve. |
+| Todo con Argo y PR a main por cada cambio | Limpio, pero inviable con muchas pruebas: cada iteración es una PR. |
+| Base en Argo + `helm template` + `kubectl apply` de objetos sueltos | El apply quita el tracking de Argo. Los objetos del chart se recuperan en el siguiente sync, pero lo nuevo que crees no lo limpia prune → restos (ver [[Argo CD - Sync, self-heal y prune#6. Casos de uso\|caso 6.12]]). |
+| Apuntar la app existente a una rama | Funciona, pero hay que cambiar `targetRevision` (otro cambio en Git si la app está en un app-of-apps) y recordar el orden al acabar (ver [[Argo CD - Sync, self-heal y prune#6. Casos de uso\|caso 6.13]]). |
+
+La idea de "mitad y mitad" (base en Argo y values propios encima) es buena; solo que la forma de hacerlo es con overrides en la Application, no con `kubectl apply`.
 
 ## Paso 0 (siempre): validar antes de tocar el cluster
 
@@ -46,6 +59,38 @@ argocd app diff mi-app --local ./mi-chart
 
 Muchos errores (templates rotos, values mal indentados, nombres de campos) salen aquí sin esperar a un sync.
 
+## Cómo funciona `argocd app set` / `unset`
+
+`argocd app set` no toca el chart ni el cluster: **edita el objeto Application** en el cluster (no en Git). Para Argo, el desired state es el chart de Git renderizado con los parámetros de la Application, así que **sí cambia el desired state**: al sincronizar lo aplica, lo da por `Synced`, y tracking y prune siguen funcionando.
+
+Antes:
+
+```yaml
+spec:
+  source:
+    repoURL: https://git/mi-repo
+    path: charts/mi-chart
+    targetRevision: main
+    helm:
+      valueFiles:
+        - values.yaml
+```
+
+`argocd app set mi-app --helm-set image.tag=dev` añade:
+
+```yaml
+    helm:
+      valueFiles:
+        - values.yaml
+      parameters:
+        - name: image.tag
+          value: dev
+```
+
+Equivale a `helm upgrade -f values.yaml --set image.tag=dev`. `argocd app unset mi-app --parameter image.tag` borra ese bloque y el render vuelve a ser solo lo de Git.
+
+Con un fichero entero de values: `--values-literal-file mis-values-dev.yaml` copia su contenido en `spec.source.helm.values`, y `argocd app unset mi-app --values-literal` lo quita. Todo esto también se puede hacer con `kubectl edit application mi-app -n argocd`.
+
 ## Caso A: despliegue nuevo
 
 ### A1. Si no depende de AWS: cluster local efímero
@@ -56,7 +101,19 @@ Limitación: si el chart necesita cosas de EKS (IRSA/Pod Identity, EBS/EFS, ALB,
 
 ### A2. En el cluster de dev compartido: Application de pruebas en su propio namespace
 
-1. Crear una Application aparte (`mi-app-pruebas`) que apunte al chart en main, con `destination.namespace: mi-app-pruebas` y `CreateNamespace=true`.
+1. Crear la Application de pruebas directamente con el CLI (o `kubectl apply` de un manifiesto `Application`). La Application es un objeto más de Kubernetes y **no tiene por qué estar en Git**: no hace falta PR. Lo único que sale de Git es el chart.
+
+```bash
+argocd app create mi-app-pruebas \
+  --repo https://git/mi-repo --path charts/mi-chart --revision main \
+  --dest-server https://kubernetes.default.svc --dest-namespace mi-app-pruebas \
+  --sync-option CreateNamespace=true \
+  --values values.yaml \
+  --values-literal-file mis-values-dev.yaml
+argocd app sync mi-app-pruebas
+```
+
+   Antes, comprobar que el usuario de Argo puede crear apps en ese AppProject (RBAC, repos y destinos permitidos); en algunos sitios se restringe para que todas las apps salgan de Git.
 2. Iterar sobre los values sin Git:
 
 ```bash
@@ -71,7 +128,7 @@ argocd app sync mi-app-pruebas --local ./mi-chart
 ```
 
 3. Cuando funcione: PR con los values definitivos para la Application real.
-4. Limpiar: borrar `mi-app-pruebas` en cascada (se lleva todo lo que creó) y el namespace.
+4. Limpiar: `argocd app delete mi-app-pruebas --cascade` (se lleva todo lo que creó) y el namespace. Ver [[#Limpieza final]].
 
 Como todo lo crea Argo, no quedan restos.
 
@@ -117,6 +174,13 @@ Mientras el override está puesto, los commits que entren en main se siguen desp
 ### Si aun así se usa una rama
 
 Orden correcto: mergear → poner `targetRevision: main` → sync → borrar la rama. Si se borra la rama antes, Argo no puede generar los manifiestos, la app queda en `Unknown` con `ComparisonError` y **no sincroniza ni hace prune**: no se borra nada, pero la app queda bloqueada hasta que se vuelva a apuntar a main.
+
+## Limpieza final
+
+- **El último sync tiene que hacer prune**: o `automated.prune: true`, o `argocd app sync mi-app --prune`. Si no, lo que sobra queda vivo marcado como pendiente de prune.
+- **PVC de StatefulSets**: los crea el controlador, no Argo; no se borran ni con prune ni borrando la app en cascada. Borrarlos a mano o borrar el namespace de pruebas.
+- **Overrides**: `argocd app unset` y comprobar que `argocd app diff mi-app` sale vacío.
+- **App-of-apps**: volver a activar el self-heal del padre si se desactivó.
 
 ## Resumen
 

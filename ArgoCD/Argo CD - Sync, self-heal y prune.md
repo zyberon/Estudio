@@ -69,6 +69,66 @@ Mecánica: por defecto `kubectl apply` con merge a tres bandas (Git actual / clu
 - **Desaparece o se modifica el objeto** (alguien borra el Deployment): Argo lo marca `Missing`/`OutOfSync` y no lo recrea hasta el próximo commit o Sync manual. Justo el caso de self-heal.
 - **Lo que está en Git está roto**: sincronizar no arregla nada.
 
-## 6. Desarrollo
+## 6. Casos de uso
+
+Salvo que se diga otra cosa: app con `automated` activado, recursos definidos en el chart/manifiesto de Git.
+
+### 6.1 Cambio la imagen a mano, `selfHeal: false` y no entra ningún commit
+**Se queda.** En cada refresh Argo ve el drift y marca `OutOfSync`, pero no sincroniza: el auto-sync solo actúa cuando cambia Git, y una sola vez por revisión.
+
+### 6.2 Lo mismo, pero bajo la reconciliación a 30 s
+**Nada cambia.** El refresh solo compara; bajarlo hace que Argo detecte antes, no que sincronice más. Lo que hace que se revierta el drift es `selfHeal: true`, no el intervalo.
+
+### 6.3 Cambio `resources` a mano y llega un commit que toca otra cosa del Deployment
+**Se pierde mi cambio.** El commit dispara el sync y el sync reaplica el manifiesto entero del recurso, no solo lo que cambió en el commit. Como `resources` está definido en Git, vuelve al valor de Git. El commit es solo el disparador; da igual qué toque.
+
+### 6.4 Cambio la imagen a mano y el commit trae una imagen nueva
+**Gana la del commit.** Mismo motivo: en el sync manda Git.
+
+### 6.5 Añado a mano un campo que no está en el manifiesto
+**Sobrevive a cualquier sync.** El apply solo pisa los campos que declara y solo borra los que él puso antes. Ej.: Git define `limits.cpu`; yo añado `requests.memory` → `requests.memory` se queda, `limits.cpu` vuelve a Git. Lo mismo con `replicas` si el manifiesto no lo define, o una anotación propia.
+
+### 6.6 Un commit quita del manifiesto un campo que antes estaba
+**Se borra del recurso vivo**, aunque yo lo hubiera modificado a mano: estaba en el último apply de Argo y ya no está en Git.
+
+### 6.7 Quiero que Argo no pise un campo concreto (p. ej. `replicas` con HPA)
+`ignoreDifferences` sobre ese campo **y** `RespectIgnoreDifferences=true`. Sin la segunda, solo se oculta el diff en la UI y el sync lo pisa igual.
+
+```yaml
+spec:
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+```
+
+### 6.8 Alguien le da a Sync a mano (con `selfHeal: false`)
+**Igual que un commit:** se reaplica todo y se pierden los cambios manuales en campos de Git. Excepción: sync selectivo (`argocd app sync mi-app --resource apps:Deployment:mi-deploy` o marcando recursos en la UI), que solo toca los recursos elegidos.
+
+### 6.9 Creo objetos a mano en un namespace cualquiera (`selfHeal` y `prune` a `true`)
+**No los toca.** Sin etiqueta/anotación de tracking no pertenecen a ninguna app; el tracking es por recurso, no por namespace. Riesgo: si el objeto lleva `app.kubernetes.io/instance: <nombre-de-una-app>` (típico al copiar manifiestos de un chart), Argo lo cree suyo y prune lo borra.
+
+### 6.10 Quito un componente del chart
+- `prune: true` → se borra en el siguiente sync.
+- `prune: false` → se queda vivo; la app queda `OutOfSync` con el recurso pendiente de prune hasta un Sync manual con prune.
+- Para que nunca se borre: anotación `argocd.argoproj.io/sync-options: Prune=false`.
+
+### 6.11 Se quita de Git el namespace que gestiona Argo
+Con prune, **se borra el namespace con todo lo de dentro**, incluido lo creado a mano.
+
+### 6.12 Hago `helm template` + `kubectl apply` de un objeto que gestiona Argo
+El apply le **quita el tracking** (estaba en el último apply de Argo y no en mi manifiesto) y el objeto queda fuera de la app. En el siguiente sync Argo lo reaplica, le devuelve la etiqueta y lo re-adopta. Pero los objetos **nuevos** que cree así no llevan tracking → prune no los borra → **restos**.
+
+### 6.13 La app apunta a una rama y la rama se borra
+Argo no puede generar los manifiestos: app en `Unknown` con `ComparisonError`. **No sincroniza ni hace prune: no se borra nada**, pero la app queda bloqueada hasta volver a apuntar a una revisión que exista. Orden correcto: mergear → `targetRevision: main` → sync → borrar rama.
+
+### 6.14 Borro una app en cascada y tenía un StatefulSet
+Se borra todo lo que creó Argo, **pero no los PVC** de `volumeClaimTemplates`: los crea el controlador de Kubernetes, no Argo. Limpiarlos a mano o borrar el namespace si es de pruebas.
+
+## 7. Desarrollo
 
 Las opciones para iterar (rama, overrides con `argocd app set`, `sync --local`, entornos efímeros) y el flujo recomendado para despliegues nuevos y existentes están en [[Argo CD - Flujo de desarrollo con Helm]].
