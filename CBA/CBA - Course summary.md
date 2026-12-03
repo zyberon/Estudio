@@ -273,18 +273,19 @@ spec:
 
 Se declaran en un lado y Backstage muestra la relación inversa en el otro.
 
-| Campo en `spec` | Dónde | Relación que genera |
-| --- | --- | --- |
-| `owner` | Casi todos los kinds | `ownedBy` / `ownerOf` (grupo por defecto; `user:` para personas) |
-| `system` | Component, API, Resource | `partOf` / `hasPart` |
-| `domain` | System | `partOf` / `hasPart` |
-| `subdomainOf` | Domain | Dominio dentro de otro |
-| `providesApis` | Component | `providesApi` / `apiProvidedBy` |
-| `consumesApis` | Component | `consumesApi` |
-| `dependsOn` | Component, Resource | `dependsOn` (p. ej. `resource:auth-db`) |
-| `memberOf` / `members` | User / Group | `memberOf` / `hasMember` |
-| `parent` / `children` | Group | `childOf` / `parentOf` |
-
+| Campo en `spec`        | Dónde                    | Relación que genera                                              |
+| ---------------------- | ------------------------ | ---------------------------------------------------------------- |
+| `owner`                | Casi todos los kinds     | `ownedBy` / `ownerOf` (grupo por defecto; `user:` para personas) |
+| `system`               | Component, API, Resource | `partOf` / `hasPart`                                             |
+| `domain`               | System                   | `partOf` / `hasPart`                                             |
+| `subdomainOf`          | Domain                   | Dominio dentro de otro                                           |
+| `providesApis`         | Component                | `providesApi` / `apiProvidedBy`                                  |
+| `consumesApis`         | Component                | `consumesApi`                                                    |
+| `dependsOn`            | Component, Resource      | `dependsOn` (p. ej. `resource:auth-db`)                          |
+| `memberOf` / `members` | User / Group             | `memberOf` / `hasMember`                                         |
+| `parent` / `children`  | Group                    | `childOf` / `parentOf`                                           |
+|                        |                          |                                                                  |
+![[Pasted image 20261203010631.png]]
 Una API puede llevar su definición inline (`definition: |`) o apuntar a un fichero con `$text: <url>`. Para leer URLs externas el host debe estar en `backend.reading.allow`; si no, salta `NotAllowedError`.
 
 ## Registro de entidades
