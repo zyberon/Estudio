@@ -1,5 +1,5 @@
 ---
-tags: [sso, entra-id, identidad, oidc, saml]
+tags: [sso, entra-id, identidad, oidc, saml, scope, claims, jwt]
 created: 2026-11-04
 fuente: https://claude.ai/code/artifact/d95cbb38-85de-476d-ab5b-46f555bfb587
 ---
@@ -12,11 +12,30 @@ Single Sign-On: inicias sesión una vez en un sitio central y entras en varias a
 - Autorización = qué puedes hacer
 - IdP = Entra ID
 
+Relacionado: [[SSO - Repaso de lo entendido]] (lo que entendía del SSO y las correcciones).
+
 ## Qué es SSO
 
 SSO no es un estándar. Es el concepto de centralizar el acceso: un único proveedor de identidad comprueba quién eres y las aplicaciones confían en él. Lo implementan estándares concretos, sobre todo OpenID Connect (OIDC), OAuth 2.0 y SAML.
 
 Lo que se gana: una sola contraseña y un solo MFA, las altas y bajas en un único sitio, y aplicaciones que no guardan contraseñas. Si alguien se va de la empresa, se desactiva en Entra ID y deja de poder iniciar sesión en todas las aplicaciones conectadas (salvo las vías alternativas que se explican [[#Quién decide qué|más abajo]]).
+
+## Sin IdP
+
+Sin IdP, cada aplicación se encarga de todo: guarda sus usuarios y contraseñas, tiene su propia pantalla de login, su MFA si lo tiene y sus propios grupos. Es lo que pasa con el usuario `admin/admin` que crea por defecto el chart de Airflow, o con los usuarios IAM de AWS: viven en la aplicación y Entra ID no sabe que existen.
+
+|                         | Sin IdP                                                                  | Con IdP                                                  |
+|-------------------------|--------------------------------------------------------------------------|----------------------------------------------------------|
+| Usuarios y contraseñas  | En cada aplicación                                                       | En Entra ID                                              |
+| Contraseñas por persona | Una por aplicación                                                       | Una                                                      |
+| Quién ve tu contraseña  | Cada aplicación                                                          | Solo Entra ID                                            |
+| MFA                     | El de cada aplicación, si tiene                                          | Uno, en Entra ID, con acceso condicional                 |
+| Grupos                  | Se crean en cada aplicación                                              | Se crean una vez en Entra ID y llegan a cada aplicación  |
+| Cuando alguien se va    | Baja en cada aplicación; la que se olvide se queda con la cuenta activa  | Se desactiva en Entra ID y deja de entrar en todas       |
+
+**Misma contraseña no es SSO.** Un paso intermedio muy común es que todas las aplicaciones validen usuario y contraseña contra el mismo directorio, normalmente Active Directory por LDAP. Tienes una sola contraseña, pero la escribes en cada aplicación y cada una la ve pasar. SSO es que solo la vea el IdP y que no tengas que volver a escribirla.
+
+**Kerberos sí es SSO**, aunque no sea web. En una red Windows haces login en el PC y el controlador de dominio te da tickets para entrar en los demás servicios internos sin volver a escribir la contraseña. Ahí el controlador de dominio hace de IdP.
 
 ## Autenticación y autorización
 
@@ -76,6 +95,14 @@ En la práctica casi todo es OIDC con OAuth 2.0, o SAML. SAML puede hacer las do
 - **OAuth 2.0:** El estándar para dar acceso delegado mediante tokens. Es el que más vas a ver.
 - **UMA:** Extensión de OAuth para que el usuario controle quién accede a sus recursos.
 - **XACML:** Lenguaje para definir reglas de permisos muy detalladas. Típico de entornos corporativos grandes.
+
+### Cuáles importan en la práctica
+
+Para el login en aplicaciones web, solo OIDC y SAML: cada aplicación se configura en Entra ID con uno de los dos. OAuth 2.0 va debajo de OIDC y entra en juego cuando la app necesita llamar a APIs.
+
+Al lado suele estar **SCIM**, que no es de login: copia usuarios y grupos del IdP a la aplicación y los quita cuando dejan de estar. Es lo que usan Databricks y AWS.
+
+El resto de la lista son casos concretos: Kerberos y LDAP en redes Windows, y RADIUS en VPN y wifi. FIDO2 es una forma de demostrar quién eres ante el IdP sin contraseña, no un protocolo entre el IdP y la aplicación.
 
 ## El flujo paso a paso
 
@@ -150,6 +177,124 @@ Depende de cómo esté programada la app. Lo más habitual y recomendable es que
 
 Lo que se evita es dejar el access token al alcance del navegador, porque quien lo robe puede usarlo hasta que caduque.
 
+## Scopes y claims
+
+Son las dos palabras que salen al configurar el SSO de cualquier aplicación. El scope es lo que la aplicación pide a Entra ID. Los claims son lo que Entra ID le contesta, escrito dentro del token.
+
+- Scope = lo que pide la app. Va en la petición, en el paso 2 del flujo.
+- Claim = cada dato que va dentro del token. Llega en el paso 7 y la app lo lee en el paso 8.
+
+App → Entra ID: «quiero `openid email profile`» → App recibe un ID token con `email`, `name`, `oid`, `groups`…
+
+### Scope
+
+Cuando la app te redirige a Entra ID en el paso 2, añade a la URL la lista de lo que quiere, separada por espacios. Es lo que hace Airflow:
+
+```
+https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/authorize
+  ?client_id=<client id del App Registration>
+  &response_type=code
+  &redirect_uri=https://airflow-test.eks-data-dev.sys.mango/auth/oauth-authorized/azure
+  &scope=openid email profile
+```
+
+Los scopes de OIDC piden datos sobre ti:
+
+| Scope            | Para qué                                                                                                  | Claims que añade en Entra ID                                     |
+|------------------|-----------------------------------------------------------------------------------------------------------|------------------------------------------------------------------|
+| `openid`         | Obligatorio. Convierte la petición en OIDC: sin él es OAuth 2.0 a secas y no hay ID token.                | `sub` y los fijos de cualquier ID token: `iss`, `aud`, `exp`, `tid`… |
+| `profile`        | Datos básicos del usuario.                                                                                | `name`, `preferred_username`, `oid`                              |
+| `email`          | El correo.                                                                                                | `email`                                                          |
+| `offline_access` | Un refresh token, para renovar el access token sin volver a pedir login. Airflow no lo pide.              | —                                                                |
+
+Los demás scopes son de APIs: piden permiso para llamar a una API en tu nombre y acaban en el access token, no en el ID token. Por ejemplo `User.Read` o `Mail.Read` de Microsoft Graph, o `api://<app>/<permiso>` si es una API vuestra que publica sus propios scopes.
+
+En Entra ID los scopes son permisos delegados: alguien tiene que consentirlos, el usuario o un administrador para todo el tenant (en una empresa lo normal es lo segundo). Se ven en el App Registration, en API permissions.
+
+**El scope no da permisos dentro de la aplicación.** `email` no deja leer tu correo: solo hace que el token traiga tu dirección. Lo que puedes hacer dentro de la app sale de los claims.
+
+### Claim
+
+Los tokens de Entra ID son JWT: tres trozos en base64 separados por puntos, `cabecera.contenido.firma`. El contenido es un JSON y cada pareja clave-valor de ese JSON es un claim. La firma demuestra que lo escribió Entra ID y que nadie lo ha cambiado, así que la app se puede fiar de lo que dicen los claims.
+
+Un ID token del login de Airflow, decodificado (valores inventados salvo el grupo):
+
+```json
+{
+  "iss": "https://login.microsoftonline.com/<tenant id>/v2.0",
+  "aud": "<client id del App Registration de Airflow>",
+  "exp": 1765290000,
+  "tid": "<tenant id>",
+  "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ",
+  "oid": "0b5d7c1e-8f2a-4c3d-9e6f-1a2b3c4d5e6f",
+  "name": "Ana García",
+  "preferred_username": "ana.garcia@empresa.com",
+  "email": "ana.garcia@empresa.com",
+  "groups": ["4773035d-ac1e-4f3b-a1f4-dc6a5190234b"]
+}
+```
+
+| Claim                                 | Qué dice                                                           | Para qué sirve                                                        |
+|---------------------------------------|--------------------------------------------------------------------|-----------------------------------------------------------------------|
+| `iss`                                 | Quién lo emitió: el Entra ID de vuestro tenant.                    | La app comprueba que viene de Entra ID.                               |
+| `aud`                                 | Para quién es: el client id de la app.                             | La app rechaza tokens hechos para otra app.                           |
+| `exp`                                 | Cuándo caduca.                                                     | La app rechaza tokens caducados.                                      |
+| `tid`                                 | El tenant.                                                         | Saber de qué organización eres.                                       |
+| `sub`                                 | Tu identificador, distinto en cada app.                            | Identificarte sin que dos apps puedan cruzar sus datos.               |
+| `oid`                                 | Tu object id en Entra ID, el mismo en todas las apps del tenant.   | Identificarte de forma estable.                                       |
+| `name`, `preferred_username`, `email` | Nombre, usuario y correo.                                          | Mostrarlos. Pueden cambiar, así que no sirven para dar permisos.      |
+| `groups`                              | Los object ids de tus grupos.                                      | Dar permisos por grupo.                                               |
+| `roles`                               | Los app roles que tienes en esa app.                               | Dar permisos por rol.                                                 |
+| `scp`                                 | Los scopes concedidos. Solo va en access tokens.                   | La API comprueba que la app puede hacer lo que le pide.               |
+
+El paso 8 del flujo es justo esto: comprobar la firma y los claims `iss`, `aud` y `exp`.
+
+### No todos los claims dependen del scope
+
+- **Llegan por el scope:** `email`, `name`, `preferred_username`, `oid`.
+- **Llegan por la configuración de la app en Entra ID:**
+  - `groups` hay que activarlo en el App Registration, en Token configuration → Add groups claim. Ahí se elige qué grupos van (de seguridad, todos o solo los asignados a la aplicación) y en qué tokens.
+  - `roles` sale de los app roles. Se definen en el App Registration, en App roles (por ejemplo `Admin` y `Viewer`), y se asignan a usuarios o grupos en la Enterprise application, en Users and groups.
+  - Los claims opcionales se añaden en Token configuration → Add optional claim. Por ejemplo `given_name` y `family_name`, que en los tokens v2.0 no vienen si no se piden.
+
+### Grupos o app roles
+
+Son las dos formas de que la app sepa qué permisos darte.
+
+|                 | Claim `groups`                                  | Claim `roles`                                                          |
+|-----------------|-------------------------------------------------|------------------------------------------------------------------------|
+| Qué lleva       | Los object ids (GUID) de tus grupos             | Los valores que definas, como `Admin` o `Viewer`                       |
+| Se configura en | Token configuration del App Registration        | App roles del App Registration y su asignación en la Enterprise application |
+| En la app       | Hay que traducir cada GUID a un permiso         | Llegan con un nombre legible                                           |
+| Límite          | Con más de 200 grupos no viene                  | Solo trae los roles de esa app                                         |
+
+**El límite de 200 grupos.** Si alguien está en más de 200 grupos, Entra ID no mete el claim `groups` en el JWT. En su lugar pone una referencia para que la app consulte los grupos aparte, en Microsoft Graph. Si la app no la sigue, para ella esa persona no tiene grupos. Se evita eligiendo «Groups assigned to the application» al configurar el claim: así solo vienen los grupos asignados a la app. Con app roles no pasa.
+
+### Ejemplo: Airflow
+
+El login de la UI de Airflow lo hace FAB (Flask AppBuilder), configurado en el `webserver_config.py` que va en los values del chart:
+
+```python
+"client_kwargs": {"scope": "openid email profile"},
+...
+AUTH_OAUTH_ROLE_KEYS = {"azure": "groups"}
+AUTH_ROLES_MAPPING = {
+    "4773035d-ac1e-4f3b-a1f4-dc6a5190234b": ["Admin"],   # MNG - Airfow - Administración
+    "68885db3-9a97-43ad-8bc3-1ea05c906253": ["Viewer"],  # MNG - Airfow - Espectador
+}
+AUTH_USER_REGISTRATION_ROLE = "Public"
+```
+
+1. **Scope.** Pide `openid email profile`, así que el ID token trae `email`, `name` y `oid`.
+2. **Quién eres.** FAB valida el ID token y crea tu usuario con sus claims: `oid` como nombre de usuario (por eso en Airflow los usuarios salen como GUIDs), `email` como correo (o `upn` si no hay `email`), y `given_name` y `family_name` como nombre y apellidos. Estos dos son claims opcionales: si no se añaden en Token configuration, el usuario se crea sin nombre.
+3. **Qué puedes hacer.** Por defecto FAB mira el claim `roles`. `AUTH_OAUTH_ROLE_KEYS` le dice que mire `groups`, y `AUTH_ROLES_MAPPING` traduce cada GUID a un rol de Airflow. Si no estás en ninguno de los dos grupos, te quedas con `Public`, que no tiene permisos.
+
+Si alguien entra como `Public` sin esperarlo, el log de `MangoSecurityManager` en el api-server saca los claims de cada login: ahí se ve si le llegó `groups` o si se pasó del límite de 200. Cómo encaja en el resto de la POC: [[Airflow - Cómo está montada la POC#Entrar en la UI]].
+
+### En SAML
+
+No hay scopes. Los claims se llaman atributos y van dentro de la aserción SAML. Cuáles van se configura en la Enterprise application, en Single sign-on → Attributes & Claims. Es el caso de [[#AWS]].
+
 ## Quién decide qué
 
 El IdP hace la autenticación entera, pero en la autorización solo pone una parte. Los permisos finos los decide siempre la aplicación.
@@ -170,7 +315,7 @@ El IdP hace la autenticación entera, pero en la autorización solo pone una par
 
 **Los grupos no son de una aplicación.** Un grupo de Entra ID es un grupo normal que asignas o sincronizas donde quieras, y el mismo grupo puede usarse en varias aplicaciones. Crear grupos por aplicación (dbx-finanzas, aws-data-dev) es una convención para tenerlo ordenado, no una obligación.
 
-**Los grupos llegan de dos formas.** Algunas aplicaciones los sincronizan por SCIM, como Databricks y AWS. Otras los leen directamente del token en cada login, porque Entra ID puede meter grupos o roles dentro del ID token.
+**Los grupos llegan de dos formas.** Algunas aplicaciones los sincronizan por SCIM, como Databricks y AWS. Otras los leen directamente del token en cada login, porque Entra ID puede meter grupos o roles dentro del ID token. Airflow es de las segundas: lee el claim `groups` (ver [[#Scopes y claims]]).
 
 **Ojo con las vías alternativas.** La autenticación es entera de Entra ID mientras el acceso pase por el SSO. En Databricks, por ejemplo, los tokens personales (PAT) permiten conectarse sin pasar por Entra ID una vez creados.
 
@@ -254,7 +399,10 @@ Si metes a alguien en dbx-finanzas en Entra ID, recibe esos permisos en Databric
 | Entra ID me da la cookie de sesión por OAuth.        | La cookie la crea la aplicación después de validar el ID token.                                                                    |
 | La cookie de sesión lleva dentro el access token.    | Depende de la aplicación. Lo recomendable es que lleve solo un identificador y que los tokens se queden en el servidor.            |
 | La autorización se puede delegar entera en Entra ID. | Entra ID gestiona quién está en cada grupo. Qué puede hacer cada grupo se define en la aplicación: Unity Catalog, permission sets… |
+| El scope `email` da acceso a mi correo.              | Solo hace que el token traiga tu dirección. Leer el correo sería otro scope, `Mail.Read` de Microsoft Graph.                       |
+| Los scopes deciden qué puedo hacer dentro de la app. | Deciden qué datos o qué APIs consigue la app. Lo que puedes hacer dentro lo decide la app con claims como `groups` o `roles`.      |
+| El claim `groups` trae el nombre de los grupos.      | Trae el object id (GUID) de cada grupo. Por eso el mapeo de Airflow usa GUIDs.                                                     |
 
 En resumen
 
-El IdP responde a quién eres y a qué grupos perteneces. La aplicación responde a qué puedes hacer dentro. OIDC, OAuth 2.0 y SAML son el idioma en el que hablan los dos.
+El IdP responde a quién eres y a qué grupos perteneces. La aplicación responde a qué puedes hacer dentro. OIDC, OAuth 2.0 y SAML son el idioma en el que hablan los dos. Los scopes son lo que la app pregunta y los claims, lo que el IdP contesta.
