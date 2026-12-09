@@ -109,13 +109,13 @@ flowchart LR
   REL -- "rollout si cambian" --> AF
 ```
 
-| Secret | Para qué | De dónde sale | Cuándo cambia |
-|---|---|---|---|
-| `airflow-metadata-rds` | Conectarse al RDS | Usuario y contraseña de Secrets Manager, con los que el ExternalSecret monta la URL de conexión | Si cambia la contraseña del RDS |
-| `airflow-connections` | Las connections, como variables `AIRFLOW_CONN_*` en todos los contenedores, también en las tareas | Secrets Manager, cifrado con sops en mng-terraform | Cuando se añade o cambia una connection en sops |
-| `airflow-entra-id` | El login con Entra ID | Secrets Manager: el App Registration | Cuando caduca el client secret |
-| `airflow-api-keys` | Firmar la cookie de la UI y los JWT de Airflow | Generado dentro del cluster por External Secrets; no está en AWS | Solo, cada unos 6 meses (`refreshInterval: 4380h`) |
-| `airflow-fernet-key` | Cifrar connections y variables en la base de datos | Un `helm install` de antes de pasar a ArgoCD; no está ni en git ni en AWS | Nunca |
+| Secret                 | Para qué                                                                                          | De dónde sale                                                                                   | Cuándo cambia                                      |
+| ---------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `airflow-metadata-rds` | Conectarse al RDS                                                                                 | Usuario y contraseña de Secrets Manager, con los que el ExternalSecret monta la URL de conexión | Si cambia la contraseña del RDS                    |
+| `airflow-connections`  | Las connections, como variables `AIRFLOW_CONN_*` en todos los contenedores, también en las tareas | Secrets Manager, cifrado con sops en mng-terraform                                              | Cuando se añade o cambia una connection en sops    |
+| `airflow-entra-id`     | El login con Entra ID                                                                             | Secrets Manager: el App Registration                                                            | Cuando caduca el client secret                     |
+| `airflow-api-keys`     | Firmar la cookie de la UI y los JWT de Airflow                                                    | Generado dentro del cluster por External Secrets; no está en AWS                                | Solo, cada unos 6 meses (`refreshInterval: 4380h`) |
+| `airflow-fernet-key`   | Cifrar connections y variables en la base de datos                                                | Un `helm install` de antes de pasar a ArgoCD; no está ni en git ni en AWS                       | Nunca                                              |
 
 - **Por qué rotan distinto.** La fernet key no puede rotar sola: si cambia, lo ya cifrado en la base de datos no se puede leer. Las claves de `airflow-api-keys` sí: si cambian, como mucho hay que volver a hacer login y alguna tarea en curso reintenta.
 - **Reloader.** Los Secrets llegan como variables de entorno, y un pod no ve el cambio hasta que se reinicia. Reloader, ya instalado en el cluster desde el repo `argocd`, vigila los Secrets que lista la anotación de cada componente (`<componente>.annotations`) y los reinicia cuando cambian. Así todos pasan a la clave nueva en cuanto cambia, en vez de cuando cada pod se reinicie por su cuenta. Durante ese rollout puede fallar alguna tarea y reintentar. Los pods de tarea no lo necesitan: cada uno arranca con el valor de ese momento.
